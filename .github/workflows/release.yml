@@ -1,0 +1,72 @@
+name: Build & Release PS4 Fan Control
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+env:
+  LLVM_VERSION: '18'
+  PS4_SDK_VERSION: 'v0.7.0'
+
+jobs:
+  build:
+    name: Build PS4 Fan Control
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "clang-$LLVM_VERSION" "lld-$LLVM_VERSION" "llvm-$LLVM_VERSION" ninja-build cmake unzip curl
+          echo "PS4_PAYLOAD_SDK=$HOME/ps4-toolchain/ps4-payload-sdk" >> "$GITHUB_ENV"
+
+      - name: Cache PS4 SDK
+        id: cache_ps4
+        uses: actions/cache@v4
+        with:
+          path: ~/ps4-toolchain
+          key: toolchain-ps4-sdk-${{ env.PS4_SDK_VERSION }}
+
+      - name: Install PS4 payload SDK
+        if: steps.cache_ps4.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/ps4-toolchain"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o ps4sdk.zip \
+            "https://github.com/ps4-payload-dev/sdk/releases/download/$PS4_SDK_VERSION/ps4-payload-sdk.zip"
+          unzip -q ps4sdk.zip -d ps4sdk
+          mv ps4sdk/ps4-payload-sdk "$PS4_PAYLOAD_SDK"
+          rm -rf ps4sdk ps4sdk.zip
+
+      - name: Build ELF & BIN
+        run: |
+          export PATH="/usr/lib/llvm-$LLVM_VERSION/bin:$PS4_PAYLOAD_SDK/bin:$PATH"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=orbis-clang \
+            -DCMAKE_CXX_COMPILER=orbis-clang++
+          cmake --build build -- -j"$(nproc)"
+          llvm-objcopy -O binary build/ps4-fan-control.elf build/ps4-fan-control.bin
+          ls -lh build/ps4-fan-control.elf build/ps4-fan-control.bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps4-fan-control
+          path: |
+            build/ps4-fan-control.elf
+            build/ps4-fan-control.bin
+
+      - name: Publish Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release create "$tag" build/ps4-fan-control.elf build/ps4-fan-control.bin \
+            --title "PS4 Fan Control $tag" \
+            --notes "Standalone PS4 Adaptive Fan Control payload (`.elf` & `.bin`) for GoldHEN / elfldr with WebUI on port :9095."
