@@ -360,10 +360,30 @@ void send_http(int fd, int code, const char *ctype, const char *body, size_t len
 }
 
 void handle_http_client(int cfd) {
+  struct timeval tv {2, 0};
+  (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  int yes = 1;
+#ifdef SO_NOSIGPIPE
+  (void)::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+#endif
+  std::string s;
   char req[2048]{};
-  const ssize_t n = ::recv(cfd, req, sizeof(req) - 1, 0);
+  ssize_t n = ::recv(cfd, req, sizeof(req) - 1, 0);
   if (n <= 0) return;
-  const std::string s(req, static_cast<size_t>(n));
+  s.append(req, static_cast<size_t>(n));
+  const size_t hdr_end = s.find("\r\n\r\n");
+  if (hdr_end != std::string::npos) {
+    size_t cl = 0;
+    const size_t clp = s.find("Content-Length:");
+    if (clp != std::string::npos && clp < hdr_end)
+      cl = static_cast<size_t>(std::strtoul(s.c_str() + clp + 15, nullptr, 10));
+    while (s.size() < hdr_end + 4 + cl && s.size() < 16384) {
+      n = ::recv(cfd, req, sizeof(req) - 1, 0);
+      if (n <= 0) break;
+      s.append(req, static_cast<size_t>(n));
+    }
+  }
   if (s.rfind("GET /api/status", 0) == 0) {
     FanConfig cfg;
     FanTelemetry tel;
@@ -372,12 +392,17 @@ void handle_http_client(int cfd) {
       cfg = g_cfg;
       tel = g_tel;
     }
-    char out[320];
+    std::string esc_err;
+    for (char c : tel.last_err) {
+      if (c == '"' || c == '\\') esc_err.push_back('\\');
+      if (static_cast<unsigned char>(c) >= 0x20) esc_err.push_back(c);
+    }
+    char out[384];
     std::snprintf(out, sizeof(out),
                   "{\"mode\":%d,\"target\":%d,\"raw_temp\":%d,\"applied\":%d,\"icc_ok\":%s,\"err\":\"%s\"}",
                   static_cast<int>(cfg.mode), cfg.target_temp, tel.raw_temp,
                   tel.applied_threshold, tel.icc_ok ? "true" : "false",
-                  tel.last_err.c_str());
+                  esc_err.c_str());
     send_http(cfd, 200, "application/json", out, std::strlen(out));
     return;
   }
